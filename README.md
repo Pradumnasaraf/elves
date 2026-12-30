@@ -8,6 +8,8 @@ opens a pull request for each upgrade that comes out clean and passing.
 Your dependencies run code on your machine the moment you install them.
 Elves runs that code somewhere it cannot hurt you, and watches what it does.
 
+[![Elves demo: a real run on Fly.io Sprites quarantines a bad package and opens two pull requests (1:27)](docs/demo.jpg)](https://youtu.be/QmvzDkixnWk)
+
 ## How it works
 
 Elves uses two Sprites:
