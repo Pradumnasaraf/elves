@@ -29,10 +29,25 @@ For each upgrade, the agent:
    `-fixes` times.
 4. Rolls the bench back to the checkpoint.
 
-An upgrade is **quarantined** if, during install or tests, it wrote outside
-the project (for example `~/.bashrc`) or tried to reach a host the policy
-refuses. Elves reads the refusals from the Sprite's egress audit. Quarantined
-and broken upgrades get no pull request.
+An upgrade is **quarantined** if, during install or tests, it:
+
+- wrote anywhere on the bench's disk outside the project, npm's cache and
+  temporary folders (for example `~/.bashrc`). Elves compares inode change
+  times against a start time kept on the brain, so a package cannot hide a
+  write by resetting timestamps or deleting a marker;
+- changed `package.json` beyond its own entry, such as adding a script or a
+  dependency;
+- tried to reach a host the network policy refuses. Elves reads every refusal
+  from the Sprite's egress audit after the last trial, and blames each one on
+  every trial running at that moment.
+
+Quarantined and broken upgrades get no pull request. Each pull request is
+built on the exact commit Elves tested, so it shows conflicts instead of
+undoing newer work.
+
+Claude sees test output written by untrusted code. It runs without the
+Sprites token in its environment, may not read the brain's credential files
+or `/proc`, and is told to treat that output as data.
 
 GitHub is reached only through the Sprites GitHub connector: the token stays
 with Fly.io, and neither Sprite ever holds it.
@@ -54,7 +69,7 @@ fly tokens create sprites --sprite elves-lab --expiry 72h
 ```
 
 Store it on the brain as `SPRITES_TOKEN`, copy the `elves` binary there
-(`GOOS=linux GOARCH=amd64 go build ./cmd/elves`), and run:
+(`GOOS=linux GOARCH=amd64 go build ./cmd/elves`), and run it on the brain:
 
 ```sh
 elves -try ./vendor/tinselog-2.0.0.tgz Pradumnasaraf/elves-demo
@@ -64,13 +79,15 @@ elves -try ./vendor/tinselog-2.0.0.tgz Pradumnasaraf/elves-demo
 |---|---|---|
 | `-bench` | `elves-lab` | the bench Sprite |
 | `-fixes` | `2` | how many times Claude may try to repair a failing upgrade |
-| `-try` | | a package to try adding: `name@version` or `./path/name-version.tgz`; repeatable |
+| `-try` | | a package to try adding: `name@1.2.3` or `./path/name-1.2.3.tgz`, exact versions only; repeatable |
 | `-dry-run` | off | report only, open no pull requests |
 | `-report` | | also write the report to this file |
 
 ## Limits
 
 - npm projects only, tested one upgrade at a time.
+- `package-lock.json` is taken from the bench as npm wrote it; Elves checks
+  `package.json` but not the lockfile's resolved URLs.
 - A package that waits until it runs in production, or that behaves only
   when it is not watched, is not caught. Elves raises the cost of an attack
   at install and test time; it does not prove a package safe.

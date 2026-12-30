@@ -8,7 +8,9 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"path"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -49,12 +51,20 @@ func (a *Agent) Run(ctx context.Context) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
+	sha, err := a.GitHub.Head(ctx, repo.FullName, repo.DefaultBranch)
+	if err != nil {
+		return nil, err
+	}
 	a.logf("Fetching %s@%s through the GitHub connector", repo.FullName, repo.DefaultBranch)
-	tarball, err := a.download(ctx, repo)
+	tarball, err := a.download(ctx, repo.FullName, sha)
 	if err != nil {
 		return nil, err
 	}
 	ws, err := workspace.Create(ctx, a.Dir, bytes.NewReader(tarball))
+	if err != nil {
+		return nil, err
+	}
+	pkg, err := os.ReadFile(filepath.Join(ws.Dir, "package.json"))
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +86,11 @@ func (a *Agent) Run(ctx context.Context) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	upgrades, err := npm.ParseOutdated([]byte(res.Output))
+	// npm outdated exits 1 when something is outdated; more means it failed.
+	if res.Code > 1 {
+		return nil, fmt.Errorf("npm outdated failed:\n%s", tail(res.Output, 4000))
+	}
+	upgrades, err := npm.ParseOutdated([]byte(res.Stdout))
 	if err != nil {
 		return nil, err
 	}
@@ -92,22 +106,20 @@ func (a *Agent) Run(ctx context.Context) (*Report, error) {
 	}
 
 	for _, up := range upgrades {
-		t, err := a.trial(ctx, ws, up)
+		t, err := a.trial(ctx, ws, pkg, up)
+		// Whatever happened, the next trial starts clean.
+		if rerr := a.rollBack(ctx, ws); rerr != nil && err == nil {
+			err = rerr
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", up, err)
 		}
 		report.Trials = append(report.Trials, t)
-		if err := ws.Reset(ctx); err != nil {
-			return nil, err
-		}
-		a.logf("  rolled the bench back to the checkpoint")
-		if err := a.Bench.Restore(ctx, baseline); err != nil {
-			return nil, err
-		}
 	}
 
 	a.logf("Reading the bench's egress audit")
-	denied, err := a.Bench.Denied(ctx, report.Trials[0].Start.Add(-clockSlack))
+	first, last := report.Trials[0], report.Trials[len(report.Trials)-1]
+	denied, err := a.Bench.Denied(ctx, first.Start.Add(-clockSlack), last.End.Add(clockSlack))
 	if err != nil {
 		return nil, err
 	}
@@ -118,8 +130,11 @@ func (a *Agent) Run(ctx context.Context) (*Report, error) {
 			if !t.Verdict.Ships() {
 				continue
 			}
-			if t.PR, err = a.GitHub.OpenPullRequest(ctx, repo.FullName, t.change(repo.DefaultBranch)); err != nil {
-				return nil, fmt.Errorf("%s: %w", t.Upgrade, err)
+			t.PR, err = a.GitHub.OpenPullRequest(ctx, repo.FullName, t.change(repo.DefaultBranch, sha))
+			if err != nil {
+				t.PRError = err.Error()
+				a.logf("Could not open a pull request for %s: %v", t.Upgrade, err)
+				continue
 			}
 			a.logf("Opened %s", t.PR)
 		}
@@ -127,17 +142,15 @@ func (a *Agent) Run(ctx context.Context) (*Report, error) {
 	return report, nil
 }
 
-// trial tries one upgrade on the bench, which starts at the baseline.
-func (a *Agent) trial(ctx context.Context, ws *workspace.Workspace, up npm.Upgrade) (*Trial, error) {
+// trial tries one upgrade on the bench, which starts at the baseline. pkg is
+// the baseline package.json.
+func (a *Agent) trial(ctx context.Context, ws *workspace.Workspace, pkg []byte, up npm.Upgrade) (*Trial, error) {
 	t := &Trial{Upgrade: up}
 	a.logf("%s", up)
-	if err := a.Bench.Mark(ctx); err != nil {
-		return nil, err
-	}
 	t.Start = time.Now()
 	defer func() { t.End = time.Now() }()
 
-	res, err := a.Bench.Run(ctx, "cd project && npm install "+up.Spec(), npmTimeout)
+	res, err := a.Bench.Run(ctx, "cd project && npm install "+bench.Quote([]string{up.Spec()}), npmTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -146,30 +159,20 @@ func (a *Agent) trial(ctx context.Context, ws *workspace.Workspace, up npm.Upgra
 		a.logf("  ✗ install failed")
 		return t, nil
 	}
-	if t.Touched, err = a.Bench.Touched(ctx); err != nil {
-		return nil, err
-	}
-	if len(t.Touched) > 0 {
-		t.Verdict = Quarantined
-		a.logf("  ⚠ wrote outside the project: %s", strings.Join(t.Touched, ", "))
-		return t, nil
-	}
-	if err := a.pull(ctx, ws, manifests); err != nil {
-		return nil, err
+	if suspicious, err := a.inspect(ctx, ws, pkg, t); err != nil || suspicious {
+		return t, err
 	}
 
+	// edited holds every source file Claude has changed in this trial, so a
+	// file it edits and later reverts is synced back to the bench too.
+	var edited []string
 	for attempt := 0; ; attempt++ {
 		res, err := a.Bench.Run(ctx, "cd project && npm test", npmTimeout)
 		if err != nil {
 			return nil, err
 		}
-		if t.Touched, err = a.Bench.Touched(ctx); err != nil {
-			return nil, err
-		}
-		if len(t.Touched) > 0 {
-			t.Verdict = Quarantined
-			a.logf("  ⚠ wrote outside the project: %s", strings.Join(t.Touched, ", "))
-			return t, nil
+		if suspicious, err := a.inspect(ctx, ws, pkg, t); err != nil || suspicious {
+			return t, err
 		}
 		if res.OK() {
 			t.Verdict = Passed
@@ -186,46 +189,89 @@ func (a *Agent) trial(ctx context.Context, ws *workspace.Workspace, up npm.Upgra
 			return t, nil
 		}
 		a.logf("  ✗ tests fail; asking Claude to adapt the code (attempt %d of %d)", attempt+1, a.MaxFixes)
-		if err := a.repair(ctx, ws, t); err != nil {
+		if edited, err = a.repair(ctx, ws, t, edited); err != nil {
 			return nil, err
 		}
 	}
 }
 
-// repair has Claude edit the brain's copy, then copies its edits to the bench.
-func (a *Agent) repair(ctx context.Context, ws *workspace.Workspace, t *Trial) error {
+// inspect pulls the manifests from the bench and quarantines the trial if the
+// package wrote outside the project or changed package.json beyond its own
+// entry.
+func (a *Agent) inspect(ctx context.Context, ws *workspace.Workspace, pkg []byte, t *Trial) (bool, error) {
+	touched, err := a.Bench.Touched(ctx, t.Start)
+	if err != nil {
+		return false, err
+	}
+	if len(touched) > 0 {
+		t.Verdict, t.Touched = Quarantined, touched
+		a.logf("  ⚠ wrote outside the project: %s", strings.Join(touched, ", "))
+		return true, nil
+	}
+	if err := a.pull(ctx, ws, manifests); err != nil {
+		return false, err
+	}
+	after, err := os.ReadFile(filepath.Join(ws.Dir, "package.json"))
+	if err != nil {
+		return false, err
+	}
+	if err := npm.CheckManifest(pkg, after, t.Upgrade.Name); err != nil {
+		t.Verdict, t.Tampered = Quarantined, err.Error()
+		a.logf("  ⚠ %v", err)
+		return true, nil
+	}
+	return false, nil
+}
+
+// repair has Claude edit the brain's copy, then makes the bench's copy of
+// every file Claude has touched in this trial match it.
+func (a *Agent) repair(ctx context.Context, ws *workspace.Workspace, t *Trial, edited []string) ([]string, error) {
 	summary, err := a.Fixer(ctx, fix.Request{Dir: ws.Dir, Upgrade: t.Upgrade.String(), Failure: t.Output})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	t.Fix = summary
 	a.logf("  Claude: %s", summary)
 	// The fixer may not touch the manifests; put the bench's back.
 	if err := a.pull(ctx, ws, manifests); err != nil {
-		return err
+		return nil, err
 	}
 	changed, err := ws.Changed(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	files, err := ws.Files(changed)
-	if err != nil {
-		return err
-	}
-	var edited []string
-	for p := range files {
-		if !isManifest(p) {
+	for _, p := range changed {
+		if !slices.Contains(manifests, p) && !slices.Contains(edited, p) {
 			edited = append(edited, p)
 		}
 	}
-	if len(edited) == 0 {
-		return nil
-	}
-	tarball, err := ws.Tar(ctx, edited)
+	files, err := ws.Files(edited)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return a.Bench.Overlay(ctx, bytes.NewReader(tarball))
+	var present, gone []string
+	for _, p := range edited {
+		if files[p].Content == nil {
+			gone = append(gone, p)
+		} else {
+			present = append(present, p)
+		}
+	}
+	if len(gone) > 0 {
+		if err := a.Bench.Remove(ctx, gone); err != nil {
+			return nil, err
+		}
+	}
+	if len(present) > 0 {
+		tarball, err := ws.Tar(ctx, present)
+		if err != nil {
+			return nil, err
+		}
+		if err := a.Bench.Overlay(ctx, bytes.NewReader(tarball)); err != nil {
+			return nil, err
+		}
+	}
+	return edited, nil
 }
 
 // collect records the files a shipped upgrade changes.
@@ -241,13 +287,22 @@ func (a *Agent) collect(ctx context.Context, ws *workspace.Workspace, t *Trial) 
 	return err
 }
 
+// rollBack returns the workspace and the bench to the baseline.
+func (a *Agent) rollBack(ctx context.Context, ws *workspace.Workspace) error {
+	if err := ws.Reset(ctx); err != nil {
+		return err
+	}
+	a.logf("  rolled the bench back to the checkpoint")
+	return a.Bench.Restore(ctx, baseline)
+}
+
 // pull copies files from the bench's project into the workspace.
 func (a *Agent) pull(ctx context.Context, ws *workspace.Workspace, paths []string) error {
 	tarball, err := a.Bench.Fetch(ctx, paths)
 	if err != nil {
 		return err
 	}
-	return ws.Apply(ctx, bytes.NewReader(tarball))
+	return ws.Apply(ctx, bytes.NewReader(tarball), paths)
 }
 
 func (a *Agent) npm(ctx context.Context, args, what string) error {
@@ -261,8 +316,8 @@ func (a *Agent) npm(ctx context.Context, args, what string) error {
 	return nil
 }
 
-func (a *Agent) download(ctx context.Context, repo github.Repo) ([]byte, error) {
-	body, err := a.GitHub.Tarball(ctx, repo.FullName, repo.DefaultBranch)
+func (a *Agent) download(ctx context.Context, repo, sha string) ([]byte, error) {
+	body, err := a.GitHub.Tarball(ctx, repo, sha)
 	if err != nil {
 		return nil, err
 	}
@@ -272,15 +327,6 @@ func (a *Agent) download(ctx context.Context, repo github.Repo) ([]byte, error) 
 
 func (a *Agent) logf(format string, args ...any) {
 	fmt.Fprintf(a.Log, format+"\n", args...)
-}
-
-func isManifest(p string) bool {
-	for _, m := range manifests {
-		if path.Clean(p) == m {
-			return true
-		}
-	}
-	return false
 }
 
 func joinUpgrades(ups []npm.Upgrade) string {

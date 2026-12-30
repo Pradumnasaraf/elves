@@ -39,15 +39,16 @@ func (b *Bench) Name() string { return b.name }
 
 // Result is the outcome of one command on the bench.
 type Result struct {
-	Output string
+	Stdout string // standard output alone, for parsing
+	Output string // standard output and error interleaved, for people
 	Code   int
 }
 
 // OK reports whether the command exited 0.
 func (r Result) OK() bool { return r.Code == 0 }
 
-// Run runs a bash script on the bench, in Workdir, and returns its combined
-// output and exit code. A non-zero exit is a Result, not an error.
+// Run runs a bash script on the bench and returns its output and exit code.
+// A non-zero exit is a Result, not an error.
 func (b *Bench) Run(ctx context.Context, script string, timeout time.Duration) (Result, error) {
 	return b.run(ctx, script, nil, timeout)
 }
@@ -55,26 +56,27 @@ func (b *Bench) Run(ctx context.Context, script string, timeout time.Duration) (
 func (b *Bench) run(ctx context.Context, script string, stdin io.Reader, timeout time.Duration) (Result, error) {
 	cmd := b.client.Sprites.Exec.Command(b.name, "bash", "-lc", script)
 	cmd.Dir = "/home/sprite"
-	var out bytes.Buffer
+	var stdout, combined bytes.Buffer
+	cmd.Stdout, cmd.Stderr = io.MultiWriter(&stdout, &combined), &combined
 	var err error
 	if stdin == nil {
-		cmd.Stdout, cmd.Stderr = &out, &out
 		err = cmd.Run(ctx, timeout)
 	} else {
 		// Only the streaming call forwards stdin; it takes its deadline from ctx.
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, &out, &out
+		cmd.Stdin = stdin
 		err = cmd.RunStreaming(ctx)
 	}
+	res := Result{Stdout: stdout.String(), Output: combined.String()}
 	var exit *sprites.ExitError
 	switch {
 	case errors.As(err, &exit):
-		return Result{Output: out.String(), Code: exit.ExitCode()}, nil
+		res.Code = exit.ExitCode()
 	case err != nil:
 		return Result{}, fmt.Errorf("run on %s: %w", b.name, err)
 	}
-	return Result{Output: out.String()}, nil
+	return res, nil
 }
 
 // Lockdown limits the bench's outbound traffic to the package registries.
@@ -115,7 +117,7 @@ func (b *Bench) untar(ctx context.Context, script string, tarball io.Reader) err
 func (b *Bench) Fetch(ctx context.Context, paths []string) ([]byte, error) {
 	// Exec output arrives as text with invalid UTF-8 replaced, so the
 	// tarball travels as base64.
-	script := "tar -cz -C " + Workdir + " -- " + shellQuote(paths) + " | base64 -w0"
+	script := "tar -cz -C " + Workdir + " -- " + Quote(paths) + " | base64 -w0"
 	res, err := b.Run(ctx, script, time.Minute)
 	if err != nil {
 		return nil, err
@@ -123,10 +125,20 @@ func (b *Bench) Fetch(ctx context.Context, paths []string) ([]byte, error) {
 	if !res.OK() {
 		return nil, fmt.Errorf("fetch %s from %s: %s", strings.Join(paths, ", "), b.name, res.Output)
 	}
-	return base64.StdEncoding.DecodeString(strings.TrimSpace(res.Output))
+	return base64.StdEncoding.DecodeString(strings.TrimSpace(res.Stdout))
 }
 
-func shellQuote(args []string) string {
+// Remove deletes the named files from Workdir.
+func (b *Bench) Remove(ctx context.Context, paths []string) error {
+	res, err := b.Run(ctx, "cd "+Workdir+" && rm -f -- "+Quote(paths), time.Minute)
+	if err == nil && !res.OK() {
+		err = fmt.Errorf("remove on %s: %s", b.name, res.Output)
+	}
+	return err
+}
+
+// Quote quotes each argument for bash and joins them with spaces.
+func Quote(args []string) string {
 	quoted := make([]string, len(args))
 	for i, a := range args {
 		quoted[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"

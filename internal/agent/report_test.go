@@ -46,3 +46,25 @@ func TestOnlyPassingVerdictsShip(t *testing.T) {
 		}
 	}
 }
+
+func TestAttributeBlamesEveryOverlappingTrialOncePerHost(t *testing.T) {
+	t0 := time.Unix(1_800_000_000, 0)
+	a := &Trial{Start: t0, End: t0.Add(10 * time.Second), Verdict: Passed}
+	b := &Trial{Start: t0.Add(11 * time.Second), End: t0.Add(20 * time.Second), Verdict: Passed}
+	r := &Report{Trials: []*Trial{a, b}}
+	hit := bench.Attempt{At: t0.Add(12 * time.Second), Host: "evil.example.com", Port: 53, Protocol: "dns"}
+	r.attribute([]bench.Attempt{hit, hit, {At: t0.Add(15 * time.Second), Host: "evil.example.com", Port: 53, Protocol: "dns"}})
+	if a.Verdict != Quarantined || b.Verdict != Quarantined {
+		t.Fatalf("verdicts = %s, %s; both windows contain the attempt", a.Verdict, b.Verdict)
+	}
+	if len(b.Denied) != 1 {
+		t.Fatalf("b.Denied = %v, want one entry per host", b.Denied)
+	}
+}
+
+func TestBranchNamesAreValidRefs(t *testing.T) {
+	tr := &Trial{Upgrade: npm.Upgrade{Name: "@types/node", Current: "20.0.0", Latest: "22.1.0"}}
+	if got := tr.change("main", "sha").Branch; got != "elves/types-node-22.1.0" {
+		t.Fatalf("branch = %q", got)
+	}
+}
