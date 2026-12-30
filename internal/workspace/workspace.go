@@ -28,12 +28,12 @@ func Create(ctx context.Context, dir string, tarball io.Reader) (*Workspace, err
 		return nil, err
 	}
 	w := &Workspace{Dir: dir}
-	if err := w.untar(ctx, tarball, "--strip-components=1"); err != nil {
+	if err := untar(ctx, dir, tarball, "--strip-components=1"); err != nil {
 		return nil, err
 	}
 	for _, args := range [][]string{
 		{"init", "-q"},
-		{"add", "-A"},
+		{"add", "-A", "-f"},
 		{"-c", "user.name=elves", "-c", "user.email=elves@localhost", "commit", "-q", "-m", "baseline"},
 	} {
 		if _, err := w.git(ctx, args...); err != nil {
@@ -43,15 +43,41 @@ func Create(ctx context.Context, dir string, tarball io.Reader) (*Workspace, err
 	return w, nil
 }
 
-// Apply unpacks a tarball of project files over the workspace.
-func (w *Workspace) Apply(ctx context.Context, tarball io.Reader) error {
-	return w.untar(ctx, tarball)
+// Apply unpacks the named regular files from a tarball over the workspace and
+// ignores anything else in it, so a tarball from the bench can only change
+// the files that were asked for.
+func (w *Workspace) Apply(ctx context.Context, tarball io.Reader, paths []string) error {
+	tmp, err := os.MkdirTemp("", "elves-apply-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	if err := untar(ctx, tmp, tarball); err != nil {
+		return err
+	}
+	for _, p := range paths {
+		info, err := os.Lstat(filepath.Join(tmp, p))
+		if err != nil {
+			return fmt.Errorf("apply %s: %w", p, err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("apply %s: not a regular file", p)
+		}
+		b, err := os.ReadFile(filepath.Join(tmp, p))
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(w.Dir, p), b, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Changed lists the files that differ from the baseline, deleted ones
 // included.
 func (w *Workspace) Changed(ctx context.Context) ([]string, error) {
-	out, err := w.git(ctx, "status", "--porcelain", "-z", "--untracked-files=all")
+	out, err := w.git(ctx, "status", "--porcelain", "-z", "--untracked-files=all", "--ignored=traditional")
 	if err != nil {
 		return nil, err
 	}
@@ -66,24 +92,40 @@ func (w *Workspace) Changed(ctx context.Context) ([]string, error) {
 
 // Diff is the change from the baseline as a unified diff.
 func (w *Workspace) Diff(ctx context.Context) (string, error) {
-	if _, err := w.git(ctx, "add", "-A"); err != nil {
+	if _, err := w.git(ctx, "add", "-A", "-f"); err != nil {
 		return "", err
 	}
 	return w.git(ctx, "diff", "--cached")
 }
 
-// Files returns the contents of the given paths. A deleted path is absent.
-func (w *Workspace) Files(paths []string) (map[string]string, error) {
-	files := make(map[string]string, len(paths))
+// File is one file's new state. A nil Content means the file was deleted.
+type File struct {
+	Content    *string
+	Executable bool
+}
+
+// Files returns the state of the given paths.
+func (w *Workspace) Files(paths []string) (map[string]File, error) {
+	files := make(map[string]File, len(paths))
 	for _, p := range paths {
-		b, err := os.ReadFile(filepath.Join(w.Dir, p))
+		full := filepath.Join(w.Dir, p)
+		info, err := os.Lstat(full)
 		if os.IsNotExist(err) {
+			files[p] = File{}
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		files[p] = string(b)
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("%s is not a regular file", p)
+		}
+		b, err := os.ReadFile(full)
+		if err != nil {
+			return nil, err
+		}
+		content := string(b)
+		files[p] = File{Content: &content, Executable: info.Mode()&0o111 != 0}
 	}
 	return files, nil
 }
@@ -105,15 +147,15 @@ func (w *Workspace) Reset(ctx context.Context) error {
 	if _, err := w.git(ctx, "reset", "-q", "--hard"); err != nil {
 		return err
 	}
-	_, err := w.git(ctx, "clean", "-q", "-fd")
+	_, err := w.git(ctx, "clean", "-q", "-fdx")
 	return err
 }
 
-func (w *Workspace) untar(ctx context.Context, r io.Reader, flags ...string) error {
-	cmd := exec.CommandContext(ctx, "tar", append([]string{"-xz", "-C", w.Dir}, flags...)...)
+func untar(ctx context.Context, dir string, r io.Reader, flags ...string) error {
+	cmd := exec.CommandContext(ctx, "tar", append([]string{"-xz", "-C", dir}, flags...)...)
 	cmd.Stdin = r
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("untar into %s: %w: %s", w.Dir, err, out)
+		return fmt.Errorf("untar into %s: %w: %s", dir, err, out)
 	}
 	return nil
 }

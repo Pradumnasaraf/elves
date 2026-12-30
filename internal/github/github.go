@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 )
 
@@ -73,6 +74,17 @@ func (c *Client) Repo(ctx context.Context, repo string) (Repo, error) {
 	return r, err
 }
 
+// Head returns the commit SHA a branch points to.
+func (c *Client) Head(ctx context.Context, repo, branch string) (string, error) {
+	var ref struct {
+		Object struct {
+			SHA string `json:"sha"`
+		} `json:"object"`
+	}
+	err := c.do(ctx, http.MethodGet, "/repos/"+repo+"/git/ref/heads/"+branch, nil, &ref)
+	return ref.Object.SHA, err
+}
+
 // Tarball returns a gzipped tarball of the repository at ref. Its entries
 // sit under one top-level folder, which the caller strips.
 func (c *Client) Tarball(ctx context.Context, repo, ref string) (io.ReadCloser, error) {
@@ -91,51 +103,38 @@ func (c *Client) Tarball(ctx context.Context, repo, ref string) (io.ReadCloser, 
 	return resp.Body, nil
 }
 
-// Change is one pull request to open: a new branch from base with Files
-// written over it in a single commit.
+// File is one file's new state in a Change. A nil Content deletes it.
+type File struct {
+	Content    *string
+	Executable bool
+}
+
+// Change is one pull request to open: a new branch from the commit BaseSHA
+// with Files written over it in a single commit. Basing it on the commit
+// the change was tested against, not the branch's current head, means the
+// pull request shows conflicts instead of undoing newer work.
 type Change struct {
-	Base, Branch  string
-	Title, Body   string
-	CommitMessage string
-	// Files maps paths in the repository to their new contents.
-	Files map[string]string
+	Base, BaseSHA, Branch string
+	Title, Body           string
+	CommitMessage         string
+	Files                 map[string]File
 }
 
 // OpenPullRequest commits the change on a new branch and opens a pull
 // request for it. It returns the pull request's URL.
 func (c *Client) OpenPullRequest(ctx context.Context, repo string, ch Change) (string, error) {
-	var ref struct {
-		Object struct {
-			SHA string `json:"sha"`
-		} `json:"object"`
-	}
-	if err := c.do(ctx, http.MethodGet, "/repos/"+repo+"/git/ref/heads/"+ch.Base, nil, &ref); err != nil {
-		return "", err
-	}
-	base := ref.Object.SHA
-
-	type entry struct {
-		Path    string `json:"path"`
-		Mode    string `json:"mode"`
-		Type    string `json:"type"`
-		Content string `json:"content"`
-	}
-	entries := make([]entry, 0, len(ch.Files))
-	for path, content := range ch.Files {
-		entries = append(entries, entry{Path: path, Mode: "100644", Type: "blob", Content: content})
-	}
 	var tree struct {
 		SHA string `json:"sha"`
 	}
 	if err := c.do(ctx, http.MethodPost, "/repos/"+repo+"/git/trees",
-		map[string]any{"base_tree": base, "tree": entries}, &tree); err != nil {
+		map[string]any{"base_tree": ch.BaseSHA, "tree": treeEntries(ch.Files)}, &tree); err != nil {
 		return "", err
 	}
 	var commit struct {
 		SHA string `json:"sha"`
 	}
 	if err := c.do(ctx, http.MethodPost, "/repos/"+repo+"/git/commits",
-		map[string]any{"message": ch.CommitMessage, "tree": tree.SHA, "parents": []string{base}}, &commit); err != nil {
+		map[string]any{"message": ch.CommitMessage, "tree": tree.SHA, "parents": []string{ch.BaseSHA}}, &commit); err != nil {
 		return "", err
 	}
 	if err := c.do(ctx, http.MethodPost, "/repos/"+repo+"/git/refs",
@@ -150,6 +149,31 @@ func (c *Client) OpenPullRequest(ctx context.Context, repo string, ch Change) (s
 		return "", err
 	}
 	return pr.HTMLURL, nil
+}
+
+// treeEntries is the tree API's list of changes; a deletion is a null sha.
+func treeEntries(files map[string]File) []map[string]any {
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	entries := make([]map[string]any, len(paths))
+	for i, p := range paths {
+		f := files[p]
+		mode := "100644"
+		if f.Executable {
+			mode = "100755"
+		}
+		e := map[string]any{"path": p, "mode": mode, "type": "blob"}
+		if f.Content == nil {
+			e["sha"] = nil
+		} else {
+			e["content"] = *f.Content
+		}
+		entries[i] = e
+	}
+	return entries
 }
 
 func (c *Client) do(ctx context.Context, method, path string, in, out any) error {

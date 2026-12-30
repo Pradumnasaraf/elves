@@ -9,6 +9,7 @@ import (
 	"github.com/Pradumnasaraf/elves/internal/bench"
 	"github.com/Pradumnasaraf/elves/internal/github"
 	"github.com/Pradumnasaraf/elves/internal/npm"
+	"github.com/Pradumnasaraf/elves/internal/workspace"
 )
 
 // Verdict is what Elves decided about one upgrade.
@@ -31,11 +32,13 @@ type Trial struct {
 	Verdict    Verdict
 	Denied     []bench.Attempt // connections the network policy refused
 	Touched    []string        // files written outside the project
+	Tampered   string          // how package.json changed beyond the upgrade
 	Fix        string          // Claude's summary of its change
 	Output     string          // the last failing output
-	Files      map[string]string
+	Files      map[string]workspace.File
 	Diff       string
 	PR         string
+	PRError    string
 }
 
 // Report is the outcome of one run.
@@ -44,34 +47,45 @@ type Report struct {
 	Trials            []*Trial
 }
 
-// attribute gives each refused connection to the trial running at the time,
-// and quarantines that trial.
+// attribute gives each refused connection to every trial whose time window,
+// widened by clockSlack, contains it, and quarantines those trials. When
+// windows overlap, both trials are blamed rather than risk shipping the
+// guilty one.
 func (r *Report) attribute(denied []bench.Attempt) {
-	for _, d := range denied {
-		for _, t := range r.Trials {
+	for _, t := range r.Trials {
+		seen := map[string]bool{}
+		for _, d := range denied {
 			if d.At.Before(t.Start.Add(-clockSlack)) || d.At.After(t.End.Add(clockSlack)) {
 				continue
 			}
-			t.Denied = append(t.Denied, d)
 			t.Verdict = Quarantined
-			break
+			if key := fmt.Sprintf("%s %s:%d", d.Protocol, d.Host, d.Port); !seen[key] {
+				seen[key] = true
+				t.Denied = append(t.Denied, d)
+			}
 		}
 	}
 }
 
-// change is the pull request for a shipped trial.
-func (t *Trial) change(base string) github.Change {
+// change is the pull request for a shipped trial, based on the commit sha it
+// was tested against.
+func (t *Trial) change(base, sha string) github.Change {
 	title := fmt.Sprintf("Upgrade %s from %s to %s", t.Upgrade.Name, t.Upgrade.Current, t.Upgrade.Latest)
 	if t.Upgrade.Current == "" {
 		title = fmt.Sprintf("Add %s %s", t.Upgrade.Name, t.Upgrade.Latest)
 	}
+	files := make(map[string]github.File, len(t.Files))
+	for p, f := range t.Files {
+		files[p] = github.File{Content: f.Content, Executable: f.Executable}
+	}
 	return github.Change{
 		Base:          base,
-		Branch:        "elves/" + t.Upgrade.Name + "-" + t.Upgrade.Latest,
+		BaseSHA:       sha,
+		Branch:        "elves/" + strings.TrimPrefix(strings.ReplaceAll(t.Upgrade.Name, "/", "-"), "@") + "-" + t.Upgrade.Latest,
 		Title:         title,
 		CommitMessage: title,
 		Body:          t.markdown(),
-		Files:         t.Files,
+		Files:         files,
 	}
 }
 
@@ -84,7 +98,7 @@ func (t *Trial) markdown() string {
 	case Fixed:
 		fmt.Fprintf(&b, "- The tests failed after the upgrade. Claude Code adapted the code, and they now pass: %s\n", t.Fix)
 	}
-	b.WriteString("- No outbound connection was refused and no file outside the project changed during install and tests.\n")
+	b.WriteString("- During install and tests no outbound connection was refused, no file outside the project changed, and package.json changed only in this dependency's entry.\n")
 	return b.String()
 }
 
@@ -113,6 +127,9 @@ func (t *Trial) details() string {
 	for _, f := range t.Touched {
 		parts = append(parts, fmt.Sprintf("wrote `%s`", f))
 	}
+	if t.Tampered != "" {
+		parts = append(parts, t.Tampered)
+	}
 	switch {
 	case t.Verdict == Fixed:
 		parts = append(parts, "Claude: "+strings.TrimSuffix(t.Fix, "."))
@@ -121,6 +138,9 @@ func (t *Trial) details() string {
 	}
 	if t.PR != "" {
 		parts = append(parts, t.PR)
+	}
+	if t.PRError != "" {
+		parts = append(parts, "pull request failed: "+t.PRError)
 	}
 	return strings.ReplaceAll(strings.Join(parts, "; "), "|", `\|`)
 }
