@@ -115,7 +115,7 @@ func (t *Trial) details() string {
 	}
 	switch {
 	case t.Verdict == Fixed:
-		parts = append(parts, "Claude: "+t.Fix)
+		parts = append(parts, "Claude: "+strings.TrimSuffix(t.Fix, "."))
 	case t.Verdict == Broken:
 		parts = append(parts, "tests fail")
 	}
